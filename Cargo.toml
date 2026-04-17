@@ -1,0 +1,26 @@
+[workspace]
+members = [
+    "crates/orchid_ir",
+    "crates/orchid_verify",
+    "crates/orchid_binfmt",
+    "crates/orchid_opt",
+    "crates/orchid_codegen",
+    "crates/orchid_obj",
+    "crates/orchid_link",
+    "crates/orchid_cli",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+orchid_ir = { path = "crates/orchid_ir" }
+orchid_verify = { path = "crates/orchid_verify" }
+orchid_binfmt = { path = "crates/orchid_binfmt" }
+orchid_opt = { path = "crates/orchid_opt" }
+orchid_codegen = { path = "crates/orchid_codegen" }
+orchid_obj = { path = "crates/orchid_obj" }
+orchid_link = { path = "crates/orchid_link" }

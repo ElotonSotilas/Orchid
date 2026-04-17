@@ -1,0 +1,9 @@
+[package]
+name = "orchid_binfmt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+orchid_ir.workspace = true
+orchid_verify.workspace = true

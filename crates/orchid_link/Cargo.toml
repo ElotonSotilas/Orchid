@@ -1,0 +1,8 @@
+[package]
+name = "orchid_link"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Minimal pluggable linker facade for the Orchid toolchain"
+
+[dependencies]

@@ -1,0 +1,8 @@
+[package]
+name = "orchid_opt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+orchid_ir.workspace = true
