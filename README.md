@@ -107,6 +107,49 @@ symbol is `__orchid_rodata_{SymbolId}`. See
 [`docs/spec/binary_ir.md`](docs/spec/binary_ir.md) for the full specification,
 including const tag `5` (`bytes`) encoding rules and object-emission layout.
 
+## Inline assembly (escape hatch)
+
+For hand-tuned routines that cannot be expressed in ordinary IR opcodes (syscall
+stubs, prologue/epilogue tricks, specialized SIMD kernels), Orchid exposes an
+**inline-assembly symbol** backed by [`iced-x86`](https://crates.io/crates/iced-x86):
+
+```rust
+use iced_x86::code_asm::{eax, edi, rax, rdi, CodeAssembler};
+use orchid_ir::graph::SymbolGraph;
+use orchid_ir::{InlineAsm, InlineAsmCallConv};
+
+let mut a = CodeAssembler::new(64).unwrap();
+a.mov(rax, 60u64).unwrap();    // write sys_exit number
+a.xor(edi, edi).unwrap();      // status = 0
+a.syscall().unwrap();
+a.ud2().unwrap();              // unreachable guard
+
+let asm = InlineAsm::new(
+    "orchid_exit_0",
+    InlineAsmCallConv::SysVAmd64,
+    a.take_instructions(),
+);
+
+let mut graph = SymbolGraph::new();
+let exit_sym = graph.add_inline_asm_symbol(asm);
+```
+
+The symbol participates in the graph like any other function:
+
+- It is reachable by a normal `Opcode::Call` (its calling convention must match
+  the target ABI; the x86-64 SysV tier-0 backend requires `SysVAmd64`).
+- It round-trips losslessly through the binary container (symbol kind `4`) —
+  encoded as iced instruction bytes, re-decoded on load.
+- It is emitted into `.text` at the chosen `link_name`, with the same symbol
+  visibility rules as regular functions.
+
+See the "Inline Assembly Symbols" section of
+[`docs/spec/binary_ir.md`](docs/spec/binary_ir.md) for the binary layout and
+codegen contract, and
+[`crates/orchid_codegen/tests/inline_asm_syscall_hello.rs`](crates/orchid_codegen/tests/inline_asm_syscall_hello.rs)
+for a self-contained `write` + `exit` "hello world" built out of an
+inline-assembly `_start`.
+
 ## Documentation
 
 - [`docs/spec/binary_ir.md`](docs/spec/binary_ir.md) — binary IR container spec

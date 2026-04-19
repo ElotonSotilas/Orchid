@@ -157,6 +157,10 @@ impl IrBuilder {
                     graph.add_external_function_symbol(ext)
                 }
                 crate::graph::SymbolData::Function(function) => graph.add_function_symbol(function),
+                crate::graph::SymbolData::InlineAsm(_) => unreachable!(
+                    "IrBuilder does not produce SymbolData::InlineAsm entries; use \
+                     SymbolGraph::add_inline_asm_symbol directly"
+                ),
             };
             assert_eq!(inserted_id, expected_id, "SymbolId allocation mismatch");
             graph

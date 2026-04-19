@@ -1935,12 +1935,14 @@ fn validate_instruction_semantics(
                 })?;
 
             match callee_symbol.data() {
-                orchid_ir::SymbolData::Function(_) | orchid_ir::SymbolData::ExternalFunction(_) => {}
+                orchid_ir::SymbolData::Function(_)
+                | orchid_ir::SymbolData::ExternalFunction(_)
+                | orchid_ir::SymbolData::InlineAsm(_) => {}
                 _ => {
                     return Err(VerifyError::new(
                         code::CALL_CALLEE_NOT_FUNCTION,
                         format!(
-                            "function '{}' has Call to callee {:?} that is not a function or extern declaration",
+                            "function '{}' has Call to callee {:?} that is not a function, extern, or inline-asm declaration",
                             function_name, callee_symbol_id
                         ),
                     )
@@ -2815,9 +2817,9 @@ fn operand_type(
             .and_then(|n| match n.data() {
                 orchid_ir::SymbolData::Constant(c) => Some(c.ty()),
                 orchid_ir::SymbolData::ImportedValue(i) => Some(i.ty()),
-                orchid_ir::SymbolData::Function(_) | orchid_ir::SymbolData::ExternalFunction(_) => {
-                    None
-                }
+                orchid_ir::SymbolData::Function(_)
+                | orchid_ir::SymbolData::ExternalFunction(_)
+                | orchid_ir::SymbolData::InlineAsm(_) => None,
             }),
         Operand::Block(_) => None,
     }

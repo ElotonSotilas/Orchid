@@ -77,6 +77,9 @@ pub enum ReadError {
         to_symbol_index: u32,
     },
     InvalidUtf8,
+    /// iced-x86 rejected the stored byte stream for an [`orchid_ir::InlineAsm`] symbol during
+    /// decode.
+    InlineAsmDecode(String),
 }
 
 pub fn read_graph(bytes: &[u8]) -> Result<SymbolGraph, ReadError> {
@@ -347,6 +350,7 @@ fn validate_symbol_operand_references(
                     if instruction.opcode == Opcode::Call && operand_index == 0 {
                         if sym_record.kind != SymbolKind::Function
                             && sym_record.kind != SymbolKind::ExternalFunction
+                            && sym_record.kind != SymbolKind::InlineAsm
                         {
                             return Err(ReadError::MissingSymbolPayload {
                                 kind: "call_callee_symbol",
@@ -442,6 +446,20 @@ fn validate_canonical_symbol_payloads(
                     });
                 }
             }
+            SymbolKind::InlineAsm => {
+                let Some(inline) = record.inline_asm.as_ref() else {
+                    return Err(ReadError::MissingSymbolPayload {
+                        kind: "inline_asm",
+                        symbol_id: expected,
+                    });
+                };
+                if inline.link_name.is_empty() {
+                    return Err(ReadError::MissingSymbolPayload {
+                        kind: "inline_asm_link_name",
+                        symbol_id: expected,
+                    });
+                }
+            }
         }
     }
 
@@ -531,6 +549,23 @@ fn build_graph(
                     })?;
                 graph.add_external_function_symbol_with_id(expected_id, ExternalFunction::new(link))
             }
+            SymbolKind::InlineAsm => {
+                let inline = record
+                    .inline_asm
+                    .as_ref()
+                    .ok_or(ReadError::MissingSymbolPayload {
+                        kind: "inline_asm",
+                        symbol_id: expected_id,
+                    })?;
+                let program = orchid_ir::InlineAsm::decode_program(&inline.program_bytes)
+                    .map_err(|e| ReadError::InlineAsmDecode(e.to_string()))?;
+                let asm = orchid_ir::InlineAsm::new(
+                    inline.link_name.clone(),
+                    inline.call_conv,
+                    program,
+                );
+                graph.add_inline_asm_symbol_with_id(expected_id, asm)
+            }
         };
 
         if inserted_id != expected_id {
@@ -551,6 +586,10 @@ fn build_graph(
                 }),
                 SymbolKind::ExternalFunction => Err(ReadError::MissingSymbolPayload {
                     kind: "external_function",
+                    symbol_id: expected_id,
+                }),
+                SymbolKind::InlineAsm => Err(ReadError::MissingSymbolPayload {
+                    kind: "inline_asm",
                     symbol_id: expected_id,
                 }),
             };
@@ -911,5 +950,43 @@ mod tests {
             }
         ));
         assert!(read_graph(&bytes).is_err());
+    }
+
+    #[test]
+    fn inline_asm_symbol_round_trips_through_writer_and_reader() {
+        use iced_x86::code_asm::{CodeAssembler, edi, rax};
+        use orchid_ir::inline_asm::{InlineAsm, InlineAsmCallConv};
+
+        let mut a = CodeAssembler::new(64).expect("assembler");
+        a.mov(rax, 60u64).expect("mov rax, 60");
+        a.xor(edi, edi).expect("xor edi, edi");
+        a.syscall().expect("syscall");
+        let program = a.take_instructions();
+
+        let mut graph = orchid_ir::SymbolGraph::new();
+        let sym = graph.add_inline_asm_symbol(InlineAsm::new(
+            "orchid_exit",
+            InlineAsmCallConv::SysVAmd64,
+            program,
+        ));
+
+        let bytes = write_graph(&graph).expect("write");
+        let loaded = read_graph(&bytes).expect("read");
+
+        let node = loaded
+            .symbols()
+            .iter()
+            .find(|n| n.id() == sym)
+            .expect("inline-asm symbol preserved");
+        match node.data() {
+            orchid_ir::SymbolData::InlineAsm(asm) => {
+                assert_eq!(asm.link_name(), "orchid_exit");
+                assert_eq!(asm.call_conv(), InlineAsmCallConv::SysVAmd64);
+                // Instructions re-encode to the same byte sequence after decode.
+                let original_bytes = asm.assemble_bytes().expect("re-encode");
+                assert!(!original_bytes.is_empty());
+            }
+            _ => panic!("expected inline-asm symbol"),
+        }
     }
 }

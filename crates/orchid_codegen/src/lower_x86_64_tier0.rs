@@ -55,7 +55,7 @@ use orchid_ir::graph::{SymbolData, SymbolGraph, SymbolId};
 use orchid_ir::instruction::{Instruction, Opcode, Operand};
 use orchid_ir::types::{Type, VectorDesc, VectorElem};
 use orchid_ir::value::ValueId;
-use orchid_obj::{rodata_symbol_mangle, Relocation, TextSymbol};
+use orchid_obj::{Relocation, TextSymbol, rodata_symbol_mangle};
 
 /// Hard cap on total emitted machine bytes per [`append_compiled_functions`] call.
 const MAX_EMITTED_BYTES: usize = 16 * 1024 * 1024;
@@ -98,17 +98,55 @@ pub(crate) fn append_compiled_functions(
     config: &LoweringConfig,
 ) -> Result<(), CodegenError> {
     for node in graph.symbols() {
-        let SymbolData::Function(function) = node.data() else {
-            continue;
-        };
-        let start = out.len() as u64;
-        append_function(function, graph, out, relocations, config)?;
-        let end = out.len() as u64;
-        function_symbols.push(TextSymbol {
-            name: function.name().to_string(),
-            offset: start,
-            size: end.saturating_sub(start),
-        });
+        match node.data() {
+            SymbolData::Function(function) => {
+                let start = out.len() as u64;
+                append_function(function, graph, out, relocations, config)?;
+                let end = out.len() as u64;
+                function_symbols.push(TextSymbol {
+                    name: function.name().to_string(),
+                    offset: start,
+                    size: end.saturating_sub(start),
+                });
+            }
+            SymbolData::InlineAsm(asm) => {
+                // Tier-0 SysV lowering only issues System V call sequences, so the body must
+                // honor that convention. We reject any other CC up front so callers never see
+                // a silently-miscompiled blob.
+                if asm.call_conv() != orchid_ir::InlineAsmCallConv::SysVAmd64 {
+                    return Err(CodegenError::unsupported(
+                        asm.link_name(),
+                        format!(
+                            "tier-0 x86-64 SysV target requires inline-asm call_conv=SysVAmd64, got {:?}",
+                            asm.call_conv()
+                        ),
+                    ));
+                }
+                let bytes = asm.assemble_bytes().map_err(|e| {
+                    CodegenError::unsupported(
+                        asm.link_name(),
+                        format!("inline-asm assembler rejected body: {e}"),
+                    )
+                })?;
+                if out.len().saturating_add(bytes.len()) > MAX_EMITTED_BYTES {
+                    return Err(CodegenError::unsupported(
+                        asm.link_name(),
+                        "inline-asm body would exceed tier-0 emission cap",
+                    ));
+                }
+                let start = out.len() as u64;
+                out.extend_from_slice(&bytes);
+                let end = out.len() as u64;
+                function_symbols.push(TextSymbol {
+                    name: asm.link_name().to_string(),
+                    offset: start,
+                    size: end.saturating_sub(start),
+                });
+            }
+            SymbolData::Constant(_)
+            | SymbolData::ImportedValue(_)
+            | SymbolData::ExternalFunction(_) => {}
+        }
     }
     Ok(())
 }
@@ -2612,9 +2650,11 @@ fn resolve_symbol_ty_for_call_arg(
     match node.data() {
         SymbolData::Constant(c) => Ok(c.ty()),
         SymbolData::ImportedValue(i) => Ok(i.ty()),
-        SymbolData::Function(_) | SymbolData::ExternalFunction(_) => Err(CodegenError::unsupported(
+        SymbolData::Function(_)
+        | SymbolData::ExternalFunction(_)
+        | SymbolData::InlineAsm(_) => Err(CodegenError::unsupported(
             function_name,
-            "tier-0 `call` arguments cannot be function or extern symbols",
+            "tier-0 `call` arguments cannot be function, extern, or inline-asm symbols",
         )),
     }
 }
@@ -5294,10 +5334,12 @@ fn resolve_store_value_type(
             let ty = match sym_node.data() {
                 SymbolData::Constant(c) => c.ty(),
                 SymbolData::ImportedValue(i) => i.ty(),
-                SymbolData::Function(_) | SymbolData::ExternalFunction(_) => {
+                SymbolData::Function(_)
+                | SymbolData::ExternalFunction(_)
+                | SymbolData::InlineAsm(_) => {
                     return Err(CodegenError::unsupported(
                         function_name,
-                        "store value cannot be a function or extern symbol",
+                        "store value cannot be a function, extern, or inline-asm symbol",
                     ));
                 }
             };
@@ -5391,12 +5433,12 @@ fn load_store_value_into_rax(
                     )?;
                     Ok(())
                 }
-                SymbolData::Function(_) | SymbolData::ExternalFunction(_) => Err(
-                    CodegenError::unsupported(
-                        function_name,
-                        "store value cannot be a function or extern symbol",
-                    ),
-                ),
+                SymbolData::Function(_)
+                | SymbolData::ExternalFunction(_)
+                | SymbolData::InlineAsm(_) => Err(CodegenError::unsupported(
+                    function_name,
+                    "store value cannot be a function, extern, or inline-asm symbol",
+                )),
             }
         }
         Operand::Value(value_id) => match value_id.0 {
@@ -5431,9 +5473,24 @@ fn resolve_function_symbol_name(
     match sym_node.data() {
         SymbolData::Function(callee) => Ok(callee.name().to_string()),
         SymbolData::ExternalFunction(ext) => Ok(ext.link_name().to_string()),
-        _ => Err(CodegenError::unsupported(
+        SymbolData::InlineAsm(asm) => {
+            // The tier-0 x86-64 SysV backend emits SysV call sequences; refuse to lower a call
+            // to an inline-asm symbol whose advertised CC disagrees.
+            if asm.call_conv() != orchid_ir::InlineAsmCallConv::SysVAmd64 {
+                return Err(CodegenError::unsupported(
+                    function_name,
+                    format!(
+                        "tier-0 x86-64 SysV `call` to inline-asm `{}` requires call_conv=SysVAmd64, got {:?}",
+                        asm.link_name(),
+                        asm.call_conv()
+                    ),
+                ));
+            }
+            Ok(asm.link_name().to_string())
+        }
+        SymbolData::Constant(_) | SymbolData::ImportedValue(_) => Err(CodegenError::unsupported(
             function_name,
-            "tier-0 `call` callee must be a function or extern symbol",
+            "tier-0 `call` callee must be a function, extern, or inline-asm symbol",
         )),
     }
 }
@@ -5706,10 +5763,12 @@ fn lower_single_ret(
                     )?;
                     emit_ret_maybe_mb_phi(out, config)?;
                 }
-                SymbolData::Function(_) | SymbolData::ExternalFunction(_) => {
+                SymbolData::Function(_)
+                | SymbolData::ExternalFunction(_)
+                | SymbolData::InlineAsm(_) => {
                     return Err(CodegenError::unsupported(
                         function_name,
-                        "tier-0 `ret` does not support function or extern symbols as return operands",
+                        "tier-0 `ret` does not support function, extern, or inline-asm symbols as return operands",
                     ));
                 }
             }

@@ -90,7 +90,9 @@ impl PointerAliasAnalysis {
                     self.unknown
                 }
             }
-            SymbolData::Function(_) | SymbolData::ExternalFunction(_) => self.unknown,
+            SymbolData::Function(_)
+            | SymbolData::ExternalFunction(_)
+            | SymbolData::InlineAsm(_) => self.unknown,
         }
     }
 

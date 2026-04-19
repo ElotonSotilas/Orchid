@@ -8,3 +8,4 @@ license.workspace = true
 orchid_ir.workspace = true
 orchid_obj.workspace = true
 orchid_verify.workspace = true
+iced-x86.workspace = true

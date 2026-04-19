@@ -107,11 +107,27 @@ v1 requires all six sections to be present in canonical order.
 - Symbol table payload:
   - `u32 symbol_count`
   - repeated symbol records:
-    - `u8 symbol_kind` (`0=function`, `1=constant`, `2=imported_value`)
+    - `u8 symbol_kind`:
+      - `0 = function`
+      - `1 = constant`
+      - `2 = imported_value`
+      - `3 = external_function`
+      - `4 = inline_asm`
     - if `symbol_kind == 2` (`imported_value`):
       - `u16 type_index` (index into decoded type table, little-endian)
       - `u32 source_module_len` + UTF-8 bytes
       - `u32 symbol_name_len` + UTF-8 bytes
+    - if `symbol_kind == 3` (`external_function`):
+      - `u32 link_name_len` + UTF-8 bytes (linker-visible symbol name, must be non-empty)
+    - if `symbol_kind == 4` (`inline_asm`):
+      - `u8 call_conv_tag`:
+        - `0 = sysv_amd64`
+        - `1 = win64`
+        - `2 = aapcs64`
+      - `u32 link_name_len` + UTF-8 bytes (must be non-empty)
+      - `u32 program_bytes_len` + raw bytes. The byte stream is the iced-x86 encoding of
+        the instruction body at RIP 0; the reader runs the iced 64-bit decoder to rehydrate
+        the [`Vec<iced_x86::Instruction>`] carried by the in-memory node.
     - `u32 tag_count`
     - repeated symbol tag records:
       - `u32 key_len` + UTF-8 bytes
@@ -284,6 +300,48 @@ Instructions, constants, and imported-value symbols store **`u16` indices** into
 
 This keeps string/blob literals **entirely inside the IR graph** — no separate `.s` helper,
 GAS source, or external object is required to link a program that references them.
+
+## Inline Assembly Symbols (`symbol_kind = 4`)
+
+Inline assembly is a function-shaped escape hatch: a unit of machine code described as a
+typed [`iced_x86::Instruction`] list and emitted into `.text` under a caller-chosen linker
+name. Call sites invoke an inline-assembly symbol through the ordinary `call` opcode with a
+`Symbol` operand; argument marshalling follows the advertised calling convention
+(`sysv_amd64`, `win64`, `aapcs64`) just like any other function.
+
+Construction is **safe** at the Rust API level — iced rejects malformed encodings at
+assemble time — but the caller remains responsible for honoring the ABI contract of the CC
+they declare (preserving callee-saved registers, returning via `ret`, placing the return
+value in the ABI-specified register, …).
+
+### Codegen rules
+
+- The x86-64 SysV tier-0 backend emits only SysV call sequences, so it requires every
+  inline-assembly symbol in the graph to declare `call_conv = sysv_amd64`. Any other CC
+  (including on symbols that are never directly referenced) causes the backend to reject
+  the IR with `CodegenError::Unsupported` up front.
+- A `call` whose callee is an inline-assembly symbol is lowered identically to a call to a
+  regular function declared with the same CC, including the standard relocation pointing
+  at the symbol's `link_name`.
+- The assembled body is spliced verbatim into `.text` at the symbol's `link_name` offset;
+  the inline-assembly machinery emits no relocations of its own. References to external
+  symbols from inside the body are not supported yet — split the logic across multiple
+  inline-assembly symbols and rely on the linker for cross-symbol references.
+
+### Binary encoding
+
+See the `symbol_kind = 4` row in the symbol table payload description above for the exact
+record layout. The `call_conv_tag` byte values are frozen and must not be reused:
+
+| Tag | Calling convention |
+|-----|---------------------|
+| `0` | `sysv_amd64` (Linux/macOS/BSD on x86-64) |
+| `1` | `win64` (Windows on x86-64) |
+| `2` | `aapcs64` (AArch64 Procedure Call Standard) |
+
+Reads use iced's 64-bit `Decoder` to rehydrate the instruction list from the stored byte
+stream; re-encoding the decoded instructions is guaranteed to produce the original byte
+sequence, so the binary form is the canonical one for round-trip comparisons.
 
 ## Native Codegen Subset Policy
 

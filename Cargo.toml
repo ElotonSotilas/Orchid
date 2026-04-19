@@ -24,3 +24,8 @@ orchid_opt = { path = "crates/orchid_opt" }
 orchid_codegen = { path = "crates/orchid_codegen" }
 orchid_obj = { path = "crates/orchid_obj" }
 orchid_link = { path = "crates/orchid_link" }
+
+# Minimal feature set: structured encoder for IR construction, block encoder for
+# multi-instruction lowering, decoder for binfmt rehydration. Text formatters
+# (gas/intel/masm/nasm) are intentionally off; inline-asm text is a future task.
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "encoder", "block_encoder", "decoder", "code_asm"] }

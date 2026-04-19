@@ -4,6 +4,7 @@ use crate::constant::Constant;
 use crate::external::ExternalFunction;
 use crate::function::Function;
 use crate::import::ImportedValue;
+use crate::inline_asm::InlineAsm;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -69,6 +70,11 @@ pub enum SymbolData {
     ImportedValue(ImportedValue),
     /// Function body is provided by another object at link time.
     ExternalFunction(ExternalFunction),
+    /// Function-shaped inline-assembly escape hatch. The body is a typed iced-x86 instruction
+    /// list that codegen assembles to bytes and emits into `.text` under the declared link
+    /// name. Call sites invoke it through the ordinary [`crate::instruction::Opcode::Call`]
+    /// using the advertised [`crate::InlineAsmCallConv`].
+    InlineAsm(InlineAsm),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,6 +226,12 @@ impl SymbolGraph {
         self.add_external_function_symbol(ExternalFunction::new(link_name))
     }
 
+    /// Insert an inline-assembly symbol. See [`InlineAsm`] for the ABI contract the caller is
+    /// expected to honor in the instruction body.
+    pub fn add_inline_asm_symbol(&mut self, asm: InlineAsm) -> SymbolId {
+        self.push_symbol(SymbolData::InlineAsm(asm))
+    }
+
     pub fn add_dependency(
         &mut self,
         from: SymbolId,
@@ -368,6 +380,14 @@ impl SymbolGraph {
         self.push_symbol_with_id(SymbolData::ExternalFunction(external), id)
     }
 
+    pub fn add_inline_asm_symbol_with_id(
+        &mut self,
+        id: SymbolId,
+        asm: InlineAsm,
+    ) -> SymbolId {
+        self.push_symbol_with_id(SymbolData::InlineAsm(asm), id)
+    }
+
     fn push_symbol_with_id(&mut self, data: SymbolData, id: SymbolId) -> SymbolId {
         if self.index_by_id.contains_key(&id) {
             // Avoid corrupting identity mapping. Caller should not duplicate IDs.
@@ -482,6 +502,32 @@ mod tests {
         match graph.symbols().iter().find(|n| n.id() == sym).unwrap().data() {
             SymbolData::ExternalFunction(e) => assert_eq!(e.link_name(), "printf"),
             _ => panic!("expected extern"),
+        }
+    }
+
+    #[test]
+    fn inline_asm_symbol_round_trips() {
+        use crate::inline_asm::{InlineAsm, InlineAsmCallConv};
+        use iced_x86::code_asm::{CodeAssembler, rax};
+
+        let mut a = CodeAssembler::new(64).expect("assembler");
+        a.mov(rax, 42u64).expect("mov");
+        a.ret().expect("ret");
+        let program = a.take_instructions();
+
+        let mut graph = SymbolGraph::new();
+        let sym = graph.add_inline_asm_symbol(InlineAsm::new(
+            "answer",
+            InlineAsmCallConv::SysVAmd64,
+            program.clone(),
+        ));
+        match graph.symbols().iter().find(|n| n.id() == sym).unwrap().data() {
+            SymbolData::InlineAsm(a) => {
+                assert_eq!(a.link_name(), "answer");
+                assert_eq!(a.call_conv(), InlineAsmCallConv::SysVAmd64);
+                assert_eq!(a.program(), program.as_slice());
+            }
+            _ => panic!("expected inline-asm"),
         }
     }
 }

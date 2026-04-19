@@ -168,7 +168,9 @@ fn is_pointer_symbol(graph: &SymbolGraph, sid: SymbolId) -> bool {
         .and_then(|s| match s.data() {
             SymbolData::ImportedValue(i) => Some(i.ty()),
             SymbolData::Constant(c) => Some(c.ty()),
-            SymbolData::Function(_) | SymbolData::ExternalFunction(_) => None,
+            SymbolData::Function(_)
+            | SymbolData::ExternalFunction(_)
+            | SymbolData::InlineAsm(_) => None,
         })
         .is_some_and(|ty| matches!(ty, Type::RawPtr | Type::CapPtr))
 }

@@ -10,6 +10,7 @@ pub mod graph;
 pub use alias::{AliasClassId, PointerAliasAnalysis, analyze_pointer_aliases};
 pub mod effects;
 pub mod import;
+pub mod inline_asm;
 pub mod instruction;
 pub mod types;
 pub mod value;
@@ -28,6 +29,7 @@ pub use graph::{
     SymbolData, SymbolGraph, SymbolId, SymbolNode, SymbolTag,
 };
 pub use import::ImportedValue;
+pub use inline_asm::{InlineAsm, InlineAsmCallConv, InlineAsmError};
 pub use types::Type;
 pub use value::ValueId;
 

@@ -3,8 +3,20 @@
 use crate::reader::ReadError;
 use crate::type_table::{resolve_type_index, type_index};
 use orchid_ir::import::ImportedValue;
+use orchid_ir::inline_asm::InlineAsmCallConv;
 use orchid_ir::types::Type;
 use orchid_ir::{DependencyFlags, DependencyKind, NamespaceSelector, SymbolTag};
+
+/// Persisted form of [`orchid_ir::InlineAsm`].
+///
+/// The instruction list is stored as its iced-x86 encoding (at RIP 0); the reader runs iced's
+/// 64-bit decoder to recover a [`Vec<iced_x86::Instruction>`] on load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineAsmRecord {
+    pub link_name: String,
+    pub call_conv: InlineAsmCallConv,
+    pub program_bytes: Vec<u8>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SymbolRecord {
@@ -12,6 +24,8 @@ pub struct SymbolRecord {
     pub imported: Option<ImportedValue>,
     /// When [`SymbolKind::ExternalFunction`], the undefined symbol name for the linker.
     pub extern_link_name: Option<String>,
+    /// When [`SymbolKind::InlineAsm`], the link name + calling convention + assembled bytes.
+    pub inline_asm: Option<InlineAsmRecord>,
     pub tags: Vec<SymbolTag>,
 }
 
@@ -21,6 +35,10 @@ pub enum SymbolKind {
     Constant,
     ImportedValue,
     ExternalFunction,
+    /// Function-shaped inline-assembly body, emitted verbatim into `.text` under a
+    /// caller-supplied link name. Call sites invoke it through the declared ABI just like
+    /// any other function.
+    InlineAsm,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +93,20 @@ pub fn encode_symbol_table(data: &SymbolTableData, canonical_types: &[Type]) -> 
                 let b = name.as_bytes();
                 bytes.extend_from_slice(&(b.len() as u32).to_le_bytes());
                 bytes.extend_from_slice(b);
+            }
+            SymbolKind::InlineAsm => {
+                let record = symbol
+                    .inline_asm
+                    .as_ref()
+                    .expect("InlineAsm symbol must set inline_asm payload");
+                bytes.push(record.call_conv.as_tag());
+
+                let name = record.link_name.as_bytes();
+                bytes.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(name);
+
+                bytes.extend_from_slice(&(record.program_bytes.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(&record.program_bytes);
             }
             SymbolKind::Function | SymbolKind::Constant => {}
         }
@@ -135,7 +167,10 @@ pub fn decode_symbol_table(
     let mut symbols = Vec::with_capacity(symbol_count);
     for _ in 0..symbol_count {
         let kind = tag_to_symbol_kind(read_u8(bytes, &mut cursor)?)?;
-        let (imported, extern_link_name) = match kind {
+        let mut imported = None;
+        let mut extern_link_name = None;
+        let mut inline_asm = None;
+        match kind {
             SymbolKind::ImportedValue => {
                 let ty_idx = read_u16(bytes, &mut cursor)?;
                 let ty = resolve_type_index(canonical_types, ty_idx)?;
@@ -148,10 +183,7 @@ pub fn decode_symbol_table(
                 let symbol =
                     std::str::from_utf8(symbol_bytes).map_err(|_| ReadError::InvalidUtf8)?;
 
-                (
-                    Some(ImportedValue::new(source_module, symbol, ty)),
-                    None,
-                )
+                imported = Some(ImportedValue::new(source_module, symbol, ty));
             }
             SymbolKind::ExternalFunction => {
                 let name_len = read_u32(bytes, &mut cursor)? as usize;
@@ -161,10 +193,32 @@ pub fn decode_symbol_table(
                 if name.is_empty() {
                     return Err(ReadError::InvalidSectionLayout);
                 }
-                (None, Some(name.to_string()))
+                extern_link_name = Some(name.to_string());
             }
-            SymbolKind::Function | SymbolKind::Constant => (None, None),
-        };
+            SymbolKind::InlineAsm => {
+                let cc_tag = read_u8(bytes, &mut cursor)?;
+                let call_conv = InlineAsmCallConv::from_tag(cc_tag)
+                    .ok_or(ReadError::InvalidSectionLayout)?;
+
+                let name_len = read_u32(bytes, &mut cursor)? as usize;
+                let name_bytes = read_exact(bytes, &mut cursor, name_len)?;
+                let link_name = std::str::from_utf8(name_bytes)
+                    .map_err(|_| ReadError::InvalidUtf8)?;
+                if link_name.is_empty() {
+                    return Err(ReadError::InvalidSectionLayout);
+                }
+
+                let program_len = read_u32(bytes, &mut cursor)? as usize;
+                let program_bytes = read_exact(bytes, &mut cursor, program_len)?.to_vec();
+
+                inline_asm = Some(InlineAsmRecord {
+                    link_name: link_name.to_string(),
+                    call_conv,
+                    program_bytes,
+                });
+            }
+            SymbolKind::Function | SymbolKind::Constant => {}
+        }
 
         let tag_count = read_u32(bytes, &mut cursor)? as usize;
         let mut tags = Vec::with_capacity(tag_count);
@@ -187,6 +241,7 @@ pub fn decode_symbol_table(
             kind,
             imported,
             extern_link_name,
+            inline_asm,
             tags,
         });
     }
@@ -280,6 +335,7 @@ fn symbol_kind_to_tag(kind: SymbolKind) -> u8 {
         SymbolKind::Constant => 1,
         SymbolKind::ImportedValue => 2,
         SymbolKind::ExternalFunction => 3,
+        SymbolKind::InlineAsm => 4,
     }
 }
 
@@ -289,6 +345,7 @@ fn tag_to_symbol_kind(tag: u8) -> Result<SymbolKind, ReadError> {
         1 => Ok(SymbolKind::Constant),
         2 => Ok(SymbolKind::ImportedValue),
         3 => Ok(SymbolKind::ExternalFunction),
+        4 => Ok(SymbolKind::InlineAsm),
         _ => Err(ReadError::InvalidSectionLayout),
     }
 }
@@ -333,6 +390,7 @@ mod tests {
                     kind: SymbolKind::ImportedValue,
                     imported: Some(ImportedValue::new("std.env", "argc", Type::I64)),
                     extern_link_name: None,
+                    inline_asm: None,
                     tags: vec![SymbolTag {
                         key: "namespace".to_string(),
                         value: "orchid.core".to_string(),
@@ -342,6 +400,7 @@ mod tests {
                     kind: SymbolKind::ImportedValue,
                     imported: Some(ImportedValue::new("std.env", "argv", Type::RawPtr)),
                     extern_link_name: None,
+                    inline_asm: None,
                     tags: vec![SymbolTag {
                         key: "namespace".to_string(),
                         value: "orchid.core".to_string(),
@@ -390,6 +449,7 @@ mod tests {
                 kind: SymbolKind::ExternalFunction,
                 imported: None,
                 extern_link_name: Some("printf".to_string()),
+                inline_asm: None,
                 tags: vec![],
             }],
             namespaces: vec![],
@@ -401,6 +461,44 @@ mod tests {
         assert_eq!(
             decoded.symbols[0].extern_link_name.as_deref(),
             Some("printf")
+        );
+    }
+
+    #[test]
+    fn inline_asm_symbol_round_trips() {
+        use super::InlineAsmRecord;
+        use orchid_ir::inline_asm::InlineAsmCallConv;
+
+        let types = vec![Type::I64];
+        let data = SymbolTableData {
+            symbols: vec![SymbolRecord {
+                kind: SymbolKind::InlineAsm,
+                imported: None,
+                extern_link_name: None,
+                inline_asm: Some(InlineAsmRecord {
+                    link_name: "orchid_exit".to_string(),
+                    call_conv: InlineAsmCallConv::SysVAmd64,
+                    // A couple of bytes; opaque to the symbol table codec (the reader will
+                    // later run iced to decode them; here we just check round-trip).
+                    program_bytes: vec![0x48, 0xc7, 0xc0, 0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05],
+                }),
+                tags: vec![],
+            }],
+            namespaces: vec![],
+            edges: vec![],
+        };
+        let encoded = encode_symbol_table(&data, &types);
+        let decoded = decode_symbol_table(&encoded, &types).expect("decode");
+        assert_eq!(decoded.symbols.len(), 1);
+        let record = decoded.symbols[0]
+            .inline_asm
+            .as_ref()
+            .expect("InlineAsm record present");
+        assert_eq!(record.link_name, "orchid_exit");
+        assert_eq!(record.call_conv, InlineAsmCallConv::SysVAmd64);
+        assert_eq!(
+            record.program_bytes,
+            vec![0x48, 0xc7, 0xc0, 0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05]
         );
     }
 }

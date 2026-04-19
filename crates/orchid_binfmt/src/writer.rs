@@ -5,7 +5,8 @@ use crate::format::FileHeader;
 use crate::function_bodies::encode_function_bodies;
 use crate::section::{SectionHeader, SectionKind};
 use crate::symbol_table::{
-    EdgeRecord, NamespaceRecord, SymbolKind, SymbolRecord, SymbolTableData, encode_symbol_table,
+    EdgeRecord, InlineAsmRecord, NamespaceRecord, SymbolKind, SymbolRecord, SymbolTableData,
+    encode_symbol_table,
 };
 use crate::type_table::encode_type_table;
 use orchid_ir::constant::Constant;
@@ -19,6 +20,8 @@ const SECTION_ALIGN: usize = 8;
 pub enum WriteError {
     ValueOutOfRange(&'static str),
     UnknownSymbolId(usize),
+    /// iced-x86 rejected an [`orchid_ir::InlineAsm`] body during encoding.
+    InlineAsmEncode(String),
 }
 
 pub fn write_graph(graph: &SymbolGraph) -> Result<Vec<u8>, WriteError> {
@@ -79,7 +82,7 @@ fn build_sections(graph: &SymbolGraph) -> Result<Vec<(SectionKind, Vec<u8>)>, Wr
     let types = collect_types(graph);
     let type_table = encode_type_table(&types);
     let const_pool = encode_const_pool(&extracted.constants, &types);
-    let symbol_table = encode_symbol_table(&build_symbol_table_data(graph, &extracted), &types);
+    let symbol_table = encode_symbol_table(&build_symbol_table_data(graph, &extracted)?, &types);
     let function_bodies = encode_function_bodies(&extracted.functions, &types);
 
     Ok(vec![
@@ -117,6 +120,7 @@ fn collect_types(graph: &SymbolGraph) -> Vec<Type> {
                 }
             }
             SymbolData::ExternalFunction(_) => {}
+            SymbolData::InlineAsm(_) => {}
         }
     }
     if !unique.contains(&Type::Void) {
@@ -145,6 +149,7 @@ fn extract_graph_entities(graph: &SymbolGraph) -> ExtractedGraphEntities {
             }
             orchid_ir::SymbolData::ImportedValue(_) => {}
             orchid_ir::SymbolData::ExternalFunction(_) => {}
+            orchid_ir::SymbolData::InlineAsm(_) => {}
         }
     }
 
@@ -157,7 +162,7 @@ fn extract_graph_entities(graph: &SymbolGraph) -> ExtractedGraphEntities {
 fn build_symbol_table_data(
     graph: &SymbolGraph,
     _extracted: &ExtractedGraphEntities,
-) -> SymbolTableData {
+) -> Result<SymbolTableData, WriteError> {
     let mut symbols = Vec::with_capacity(graph.symbols().len());
     for symbol in graph.symbols() {
         let mut tags = symbol.tags().to_vec();
@@ -167,26 +172,46 @@ fn build_symbol_table_data(
                 kind: SymbolKind::Function,
                 imported: None,
                 extern_link_name: None,
+                inline_asm: None,
                 tags,
             },
             orchid_ir::SymbolData::Constant(_) => SymbolRecord {
                 kind: SymbolKind::Constant,
                 imported: None,
                 extern_link_name: None,
+                inline_asm: None,
                 tags,
             },
             orchid_ir::SymbolData::ImportedValue(import) => SymbolRecord {
                 kind: SymbolKind::ImportedValue,
                 imported: Some(import.clone()),
                 extern_link_name: None,
+                inline_asm: None,
                 tags,
             },
             orchid_ir::SymbolData::ExternalFunction(ext) => SymbolRecord {
                 kind: SymbolKind::ExternalFunction,
                 imported: None,
                 extern_link_name: Some(ext.link_name().to_string()),
+                inline_asm: None,
                 tags,
             },
+            orchid_ir::SymbolData::InlineAsm(asm) => {
+                let program_bytes = asm
+                    .assemble_bytes()
+                    .map_err(|e| WriteError::InlineAsmEncode(e.to_string()))?;
+                SymbolRecord {
+                    kind: SymbolKind::InlineAsm,
+                    imported: None,
+                    extern_link_name: None,
+                    inline_asm: Some(InlineAsmRecord {
+                        link_name: asm.link_name().to_string(),
+                        call_conv: asm.call_conv(),
+                        program_bytes,
+                    }),
+                    tags,
+                }
+            }
         };
         symbols.push(record);
     }
@@ -215,11 +240,11 @@ fn build_symbol_table_data(
         }
     }
 
-    SymbolTableData {
+    Ok(SymbolTableData {
         symbols,
         namespaces,
         edges,
-    }
+    })
 }
 
 fn write_header(bytes: &mut [u8], header: &FileHeader) {

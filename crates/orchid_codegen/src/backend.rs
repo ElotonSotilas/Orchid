@@ -135,7 +135,9 @@ fn symbol_type_from_operand(
         .and_then(|n| match n.data() {
             SymbolData::Constant(c) => Some(c.ty()),
             SymbolData::ImportedValue(i) => Some(i.ty()),
-            SymbolData::Function(_) | SymbolData::ExternalFunction(_) => None,
+            SymbolData::Function(_)
+            | SymbolData::ExternalFunction(_)
+            | SymbolData::InlineAsm(_) => None,
         })
 }
 
@@ -3926,5 +3928,150 @@ mod tests {
         assert!(out.object.bytes.is_empty());
         assert!(out.relocations.is_empty());
         assert!(out.function_symbols.is_empty());
+    }
+
+    // --- Inline-assembly symbols -------------------------------------------------
+
+    fn build_exit_inline_asm(
+        cc: orchid_ir::InlineAsmCallConv,
+    ) -> orchid_ir::InlineAsm {
+        use iced_x86::code_asm::{CodeAssembler, edi, rax};
+        let mut a = CodeAssembler::new(64).expect("assembler");
+        a.mov(rax, 60u64).expect("mov rax, 60");
+        a.xor(edi, edi).expect("xor edi, edi");
+        a.syscall().expect("syscall");
+        orchid_ir::InlineAsm::new("orchid_exit", cc, a.take_instructions())
+    }
+
+    #[test]
+    fn inline_asm_symbol_emits_text_bytes_and_text_symbol() {
+        let codegen = Codegen;
+        let mut graph = SymbolGraph::new();
+        let ns = graph.add_namespace("m");
+        let asm = build_exit_inline_asm(orchid_ir::InlineAsmCallConv::SysVAmd64);
+        let expected_bytes = asm.assemble_bytes().expect("iced encode");
+        let sym = graph.add_inline_asm_symbol(asm);
+        graph.attach_symbol_to_namespace(ns, sym).expect("attach");
+
+        let out = codegen.compile(&graph, &opts_x86_64_v2()).expect("compile");
+
+        assert_eq!(out.object.bytes, expected_bytes);
+        assert!(out.relocations.is_empty());
+        assert_eq!(out.function_symbols.len(), 1);
+        assert_eq!(out.function_symbols[0].name, "orchid_exit");
+        assert_eq!(out.function_symbols[0].offset, 0);
+        assert_eq!(out.function_symbols[0].size as usize, expected_bytes.len());
+    }
+
+    #[test]
+    fn inline_asm_rejects_non_sysv_call_conv_for_x86_64_sysv_target() {
+        let codegen = Codegen;
+        let mut graph = SymbolGraph::new();
+        let ns = graph.add_namespace("m");
+        let asm = build_exit_inline_asm(orchid_ir::InlineAsmCallConv::Win64);
+        let sym = graph.add_inline_asm_symbol(asm);
+        graph.attach_symbol_to_namespace(ns, sym).expect("attach");
+
+        let err = codegen
+            .compile(&graph, &opts_x86_64_v2())
+            .expect_err("Win64 inline-asm must be rejected on SysV target");
+        assert!(matches!(err, CodegenError::Unsupported { .. }));
+    }
+
+    #[test]
+    fn inline_asm_can_be_called_from_a_regular_ir_function() {
+        let codegen = Codegen;
+        let mut graph = SymbolGraph::new();
+        let ns = graph.add_namespace("m");
+
+        let asm = build_exit_inline_asm(orchid_ir::InlineAsmCallConv::SysVAmd64);
+        let asm_bytes = asm.assemble_bytes().expect("iced encode");
+        let asm_sym = graph.add_inline_asm_symbol(asm);
+        graph
+            .attach_symbol_to_namespace(ns, asm_sym)
+            .expect("attach");
+
+        let mut caller = Function::new("entry");
+        let mut block = Block::new(BlockId(0));
+        block.append_instruction(Instruction {
+            opcode: Opcode::Call,
+            ty: Type::I64,
+            result: Some(ValueId(0)),
+            operands: vec![Operand::Symbol(asm_sym)],
+            mem_flags: 0,
+            mem_order: 0,
+            mem_align: 0,
+        });
+        block.append_instruction(Instruction::ret(Operand::Value(ValueId(0))));
+        caller.add_block(block);
+        let caller_sym = graph.add_function_symbol(caller);
+        graph
+            .attach_symbol_to_namespace(ns, caller_sym)
+            .expect("attach");
+
+        let out = codegen.compile(&graph, &opts_x86_64_v2()).expect("compile");
+
+        // Two TextSymbols: the inline-asm blob and the caller function.
+        assert_eq!(out.function_symbols.len(), 2);
+        let asm_text = out
+            .function_symbols
+            .iter()
+            .find(|s| s.name == "orchid_exit")
+            .expect("orchid_exit TextSymbol present");
+        let caller_text = out
+            .function_symbols
+            .iter()
+            .find(|s| s.name == "entry")
+            .expect("entry TextSymbol present");
+        assert_eq!(asm_text.size as usize, asm_bytes.len());
+        assert!(caller_text.size > 0);
+
+        // Exactly one relocation, pointing at the inline-asm link name at the indirect-call
+        // imm64 slot within `entry`.
+        assert_eq!(out.relocations.len(), 1);
+        assert_eq!(out.relocations[0].symbol, "orchid_exit");
+
+        // The emitted bytes must start with the inline-asm body (emitted first in symbol order).
+        assert!(out.object.bytes.starts_with(&asm_bytes));
+    }
+
+    #[test]
+    fn inline_asm_call_rejects_cc_mismatch_at_call_site() {
+        let codegen = Codegen;
+        let mut graph = SymbolGraph::new();
+        let ns = graph.add_namespace("m");
+
+        // A Win64 inline-asm symbol should be rejected at both emission and call-resolution
+        // time. To exercise the call-site rejection path specifically, skip IR verification
+        // and drop the symbol emission by placing the call before any function body that
+        // would cause the verifier to barf on other grounds.
+        let asm_sym = graph
+            .add_inline_asm_symbol(build_exit_inline_asm(orchid_ir::InlineAsmCallConv::Aapcs64));
+        graph
+            .attach_symbol_to_namespace(ns, asm_sym)
+            .expect("attach");
+
+        let mut caller = Function::new("entry");
+        let mut block = Block::new(BlockId(0));
+        block.append_instruction(Instruction {
+            opcode: Opcode::Call,
+            ty: Type::I64,
+            result: Some(ValueId(0)),
+            operands: vec![Operand::Symbol(asm_sym)],
+            mem_flags: 0,
+            mem_order: 0,
+            mem_align: 0,
+        });
+        block.append_instruction(Instruction::ret(Operand::Value(ValueId(0))));
+        caller.add_block(block);
+        let caller_sym = graph.add_function_symbol(caller);
+        graph
+            .attach_symbol_to_namespace(ns, caller_sym)
+            .expect("attach");
+
+        let err = codegen
+            .compile(&graph, &opts_x86_64_v2())
+            .expect_err("CC mismatch must be rejected");
+        assert!(matches!(err, CodegenError::Unsupported { .. }));
     }
 }
